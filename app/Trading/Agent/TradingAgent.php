@@ -96,6 +96,7 @@ final class TradingAgent implements TradingAgentInterface
                 emaFast: (int) ($this->config['level_retest_ema_fast'] ?? 8),
                 emaSlow: (int) ($this->config['level_retest_ema_slow'] ?? 21),
                 retestZoneAtr: (float) ($this->config['level_retest_retest_zone_atr'] ?? 0.25),
+                retestMaxExtensionAtr: (float) ($this->config['level_retest_retest_max_extension_atr'] ?? 1.0),
                 retestBodyAtr: (float) ($this->config['level_retest_retest_body_atr'] ?? 0.05),
                 failAtr: (float) ($this->config['level_retest_fail_atr'] ?? 0.35),
                 stopBufferAtr: (float) ($this->config['level_retest_stop_buffer_atr'] ?? 0.15),

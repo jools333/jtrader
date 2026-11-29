@@ -145,6 +145,7 @@ return [
         'level_retest_ema_fast' => 8,   // быстрая EMA для подтверждения локального тренда
         'level_retest_ema_slow' => 21,  // медленная EMA
         'level_retest_retest_zone_atr' => (float) env('TRADING_LEVEL_RETEST_ZONE_ATR', 0.25), // зона подхода к уровню
+        'level_retest_retest_max_extension_atr' => (float) env('TRADING_LEVEL_RETEST_RETEST_MAX_EXT_ATR', 1.0), // анти-погоня на свече ретеста: макс. отрыв close от уровня в ATR
         'level_retest_retest_body_atr' => (float) env('TRADING_LEVEL_RETEST_BODY_ATR', 0.05), // мин. тело свечи ретеста
         'level_retest_fail_atr' => (float) env('TRADING_LEVEL_RETEST_FAIL_ATR', 0.35), // потеря структуры до ретеста
         'level_retest_stop_buffer_atr' => (float) env('TRADING_LEVEL_RETEST_STOP_BUFFER_ATR', 0.15), // буфер стопа за экстремум

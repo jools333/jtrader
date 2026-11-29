@@ -29,6 +29,13 @@ final class BingXTradeExecutorTest extends TestCase
                             'type' => 'STOP_MARKET',
                             'stopPrice' => 0.2555,
                         ],
+                        [
+                            'orderId' => 123456791,
+                            'symbol' => 'ADA-USDT',
+                            'positionSide' => 'SHORT',
+                            'type' => 'TAKE_PROFIT_MARKET',
+                            'stopPrice' => 0.2519,
+                        ],
                     ],
                 ],
             ]),
@@ -280,6 +287,65 @@ final class BingXTradeExecutorTest extends TestCase
             $data = $request->data();
 
             return ($data['type'] ?? '') === 'STOP_MARKET' && (float) ($data['stopPrice'] ?? 0) === 0.2555;
+        });
+
+        // And a dedicated TAKE_PROFIT_MARKET fallback must also have been sent
+        Http::assertSent(function (Request $request) {
+            if (! str_contains($request->url(), '/openApi/swap/v2/trade/order')) {
+                return false;
+            }
+            $data = $request->data();
+
+            return ($data['type'] ?? '') === 'TAKE_PROFIT_MARKET'
+                && (float) ($data['stopPrice'] ?? 0) === 0.2519
+                && ($data['side'] ?? '') === 'BUY'
+                && ($data['positionSide'] ?? '') === 'SHORT';
+        });
+    }
+
+    public function test_open_position_does_not_place_take_profit_fallback_when_target1_is_zero(): void
+    {
+        Http::fake([
+            'https://open-api.bingx.com/openApi/swap/v2/trade/allOpenOrders*' => Http::response(['code' => 0, 'data' => []]),
+            'https://open-api.bingx.com/openApi/swap/v2/trade/openOrders*' => Http::response(['code' => 0, 'data' => ['orders' => []]]),
+            'https://open-api.bingx.com/openApi/swap/v2/trade/order*' => Http::response([
+                'code' => 0,
+                'data' => ['order' => ['orderId' => 123456789]],
+            ]),
+        ]);
+
+        $executor = new BingXTradeExecutor(
+            http: $this->app->make(\Illuminate\Http\Client\Factory::class),
+            config: [
+                'api_key' => 'fake-key',
+                'api_secret' => 'fake-secret',
+                'entry_order_type' => 'MARKET',
+                'base_url' => 'https://open-api.bingx.com',
+            ],
+        );
+
+        // SqueezeBreakout has target1 = 0.0 (Chandelier trailing stop, no fixed TP)
+        $signal = new EntrySignal(
+            type: SignalType::SqueezeBreakout,
+            direction: Direction::Long,
+            entryPrice: 100.0,
+            stop: 96.0,
+            target1: 0.0,
+            target2: 0.0,
+            rrRatio: 3.0,
+        );
+
+        $res = $executor->openPosition($signal, 'SOL-USDT', 10.0);
+        $this->assertTrue($res->ok);
+
+        Http::assertSent(function (Request $request) {
+            return str_contains($request->url(), '/openApi/swap/v2/trade/order')
+                && ($request->data()['type'] ?? '') === 'STOP_MARKET';
+        });
+
+        Http::assertNotSent(function (Request $request) {
+            return str_contains($request->url(), '/openApi/swap/v2/trade/order')
+                && in_array($request->data()['type'] ?? '', ['TAKE_PROFIT_MARKET', 'TAKE_PROFIT'], true);
         });
     }
 }

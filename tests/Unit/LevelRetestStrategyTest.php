@@ -242,4 +242,26 @@ class LevelRetestStrategyTest extends TestCase
             \Illuminate\Support\Carbon::setTestNow();
         }
     }
+
+    public function test_no_entry_when_retest_candle_is_overextended(): void
+    {
+        $candles = $this->setupCandles();
+        // Заменяем свечу ретеста на «погоню»: касается уровня 111.2, но закрывается
+        // на +1.35 выше уровня (~1.9 ATR при пороге 1.0 ATR).
+        $lastIdx = count($candles) - 1;
+        $orig = $candles[$lastIdx];
+        $candles[$lastIdx] = new Candle(
+            $orig->openTime,
+            111.35,
+            112.60,
+            111.25,
+            112.55,
+            $orig->volume,
+            $orig->closeTime,
+        );
+
+        $strategy = new LevelRetestStrategy(retestMaxExtensionAtr: 1.0);
+
+        $this->assertNull($strategy->evaluate($this->context($candles), new TradePlanner));
+    }
 }

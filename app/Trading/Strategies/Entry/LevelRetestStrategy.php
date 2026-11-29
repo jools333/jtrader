@@ -52,6 +52,8 @@ final class LevelRetestStrategy implements EntryStrategyInterface
         private readonly int $emaSlow = 21,
         /** Насколько близко к уровню должна подойти свеча ретеста (в ATR). */
         private readonly float $retestZoneAtr = 0.25,
+        /** Максимальный отрыв закрытия свечи ретеста от уровня, в ATR (анти-погоня; 0 = выкл). */
+        private readonly float $retestMaxExtensionAtr = 1.0,
         /** Минимальное тело свечи ретеста в ATR. */
         private readonly float $retestBodyAtr = 0.05,
         /** Неудачей считается закрытие за уровнем дальше этого ATR. */
@@ -265,21 +267,24 @@ final class LevelRetestStrategy implements EntryStrategyInterface
             actual: $structureOk ? 'ок' : 'уровень потерян',
         );
 
-        // 4. Ретест уровня: подход к уровню, закрытие за ним, направляющее тело.
+        // 4. Ретест уровня: подход к уровню, закрытие за ним без погони за импульсом, направляющее тело.
         $touchOk = $isLong
             ? $retest->low <= $level + $atr * $this->retestZoneAtr
             : $retest->high >= $level - $atr * $this->retestZoneAtr;
         $closeOk = $isLong
             ? ($retest->close > $level && $retest->close >= $retest->open)
             : ($retest->close < $level && $retest->close <= $retest->open);
+        $retestExtension = $isLong ? ($retest->close - $level) : ($level - $retest->close);
+        $retestNotExtended = $this->retestMaxExtensionAtr <= 0.0
+            || $retestExtension <= $atr * $this->retestMaxExtensionAtr;
         $retestBody = abs($retest->close - $retest->open);
-        $retestOk = $touchOk && $closeOk && $retestBody >= $atr * $this->retestBodyAtr;
+        $retestOk = $touchOk && $closeOk && $retestNotExtended && $retestBody >= $atr * $this->retestBodyAtr;
         $criteria['retest'] = new CriterionResult(
             key: 'retest',
             name: 'Ретест пробитого уровня',
             passed: $retestOk,
-            expected: sprintf('подход в зону %.2f ATR + закрытие за уровнем', $this->retestZoneAtr),
-            actual: sprintf('low=%.4f high=%.4f close=%.4f', $retest->low, $retest->high, $retest->close),
+            expected: sprintf('подход <= %.2f ATR, закрытие за уровнем (<= %.2f ATR)', $this->retestZoneAtr, $this->retestMaxExtensionAtr),
+            actual: sprintf('low=%.4f high=%.4f close=%.4f (ext=%.2f ATR)', $retest->low, $retest->high, $retest->close, $retestExtension / $atr),
             actualValue: $retest->close,
             thresholdValue: $level,
         );

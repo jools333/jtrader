@@ -140,12 +140,23 @@ final class BingXTradeExecutor implements TradeExecutorInterface
         $result = $this->send('/openApi/swap/v2/trade/order', $params);
 
         if ($result->ok && $entryType === 'MARKET') {
-            // Verify that protective stop order exists on the exchange.
-            // If the bracket parameter was dropped or rejected by BingX,
-            // immediately place a dedicated STOP_MARKET order so the position is never left naked.
+            // Give BingX a brief moment to materialize attached bracket sub-orders
+            // before inspecting openOrders, preventing unnecessary duplicate fallbacks.
+            if (! app()->runningUnitTests()) {
+                usleep(500_000);
+            }
+
+            // Verify that protective stop and take-profit orders exist on the exchange.
+            // If BingX dropped the inline bracket parameters, place dedicated orders
+            // immediately so the position is never left naked or missing its 2R target.
             if (! $this->hasOpenStopOrder($symbol, $positionSide)) {
                 Log::warning("[trade_executor] Bracket stop not detected on BingX for {$symbol} {$positionSide}. Placing dedicated STOP_MARKET order at {$stopPrice}.");
                 $this->moveStop($symbol, $signal->direction, $stopPrice, $orderQuantity);
+            }
+
+            if ($hasTakeProfit && ! $this->hasOpenTakeProfitOrder($symbol, $positionSide)) {
+                Log::warning("[trade_executor] Bracket take-profit not detected on BingX for {$symbol} {$positionSide}. Placing dedicated {$tpType} order at {$target1}.");
+                $this->placeTakeProfit($symbol, $signal->direction, $target1, $orderQuantity, $tpType);
             }
         }
 
@@ -363,6 +374,69 @@ final class BingXTradeExecutor implements TradeExecutorInterface
     public function hasOpenStopOrder(string $symbol, string $positionSide): bool
     {
         return ! empty($this->getOpenStopOrderIds($symbol, $positionSide));
+    }
+
+    /**
+     * Whether an open take-profit order (TAKE_PROFIT_MARKET or TAKE_PROFIT) exists on `symbol` for `positionSide`.
+     */
+    public function hasOpenTakeProfitOrder(string $symbol, string $positionSide): bool
+    {
+        foreach ($this->fetchOpenOrders($symbol) as $order) {
+            if (
+                ($order['positionSide'] ?? '') === $positionSide
+                && in_array($order['type'] ?? '', ['TAKE_PROFIT_MARKET', 'TAKE_PROFIT'], true)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Place a dedicated take-profit order on BingX when the inline bracket was dropped.
+     */
+    public function placeTakeProfit(
+        string $symbol,
+        Direction $direction,
+        float $targetPrice,
+        ?float $quantity = null,
+        string $tpType = 'TAKE_PROFIT_MARKET',
+    ): OrderResult {
+        $positionSide = $direction === Direction::Long ? 'LONG' : 'SHORT';
+        $side = $direction === Direction::Long ? 'SELL' : 'BUY';
+
+        $qty = ($quantity !== null && $quantity > 0.0) ? $quantity : $this->queryPositionQty($symbol, $positionSide);
+        if ($qty <= 0.0) {
+            Log::warning("[trade_executor] Cannot place take-profit for {$symbol} {$positionSide}: no open position quantity found.");
+
+            return OrderResult::failure("Cannot place take-profit for {$symbol} {$positionSide}: no open position quantity found.");
+        }
+
+        $orderQuantity = ContractPrecision::roundQuantity($qty, $symbol);
+        $roundedTarget = ContractPrecision::roundPrice($targetPrice, $symbol);
+        $orderType = in_array($tpType, ['TAKE_PROFIT', 'TAKE_PROFIT_MARKET'], true) ? $tpType : 'TAKE_PROFIT_MARKET';
+
+        $params = [
+            'symbol' => $symbol,
+            'side' => $side,
+            'positionSide' => $positionSide,
+            'type' => $orderType,
+            'stopPrice' => $roundedTarget,
+            'quantity' => $orderQuantity,
+        ];
+
+        if ($orderType === 'TAKE_PROFIT') {
+            $params['price'] = $roundedTarget;
+        }
+
+        $result = $this->send('/openApi/swap/v2/trade/order', $params);
+
+        if (! $result->ok) {
+            Log::error("[trade_executor] Failed to place dedicated {$orderType} for {$symbol} {$positionSide} at {$roundedTarget}: {$result->error}");
+        }
+
+        return $result;
     }
 
     /**
