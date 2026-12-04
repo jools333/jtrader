@@ -178,20 +178,29 @@ return [
         'squeeze_ema_trend_period' => (int) env('TRADING_SQUEEZE_EMA_TREND_PERIOD', 50),
         'squeeze_init_stop_atr' => (float) env('TRADING_SQUEEZE_INIT_STOP_ATR', 2.0),
         'squeeze_trail_atr' => (float) env('TRADING_SQUEEZE_TRAIL_ATR', 3.5),
+        // Внутрибаровая (5-мин) ступенчатая защита прибыли по R в «слепой зоне» Chandelier 3.5×ATR:
+        // при пробое после сжатия ATR расширяется на +35..50%, из-за чего Chandelier не дотягивается
+        // до безубытка вплоть до +2.4R. R-Lock закрывает эту зону (бэктест 10 мес.: +37.53R vs +33.00R,
+        // PF 1.42 vs 1.33, DD -25%, 0 сливов с >= 1R), не мешая Chandelier вести тренды +3R..+10R.
+        'squeeze_r_lock_enabled' => (bool) env('TRADING_SQUEEZE_R_LOCK_ENABLED', true),
+        'squeeze_lock1_trigger_r' => (float) env('TRADING_SQUEEZE_LOCK1_TRIGGER_R', 1.00),
+        'squeeze_lock1_stop_r' => (float) env('TRADING_SQUEEZE_LOCK1_STOP_R', 0.20),
+        'squeeze_lock2_trigger_r' => (float) env('TRADING_SQUEEZE_LOCK2_TRIGGER_R', 1.40),
+        'squeeze_lock2_stop_r' => (float) env('TRADING_SQUEEZE_LOCK2_STOP_R', 0.50),
         'squeeze_min_stop_pct' => (float) env('TRADING_SQUEEZE_MIN_STOP_PCT', 0.40),
         'squeeze_max_stop_pct' => (float) env('TRADING_SQUEEZE_MAX_STOP_PCT', 10.0),
         'squeeze_max_hold_hours' => (int) env('TRADING_SQUEEZE_MAX_HOLD_HOURS', 480), // 120 × 4h свечей = 20 дней
         'squeeze_max_signal_age_minutes' => (int) env('TRADING_SQUEEZE_MAX_SIGNAL_AGE_MINUTES', 30),
         // Динамическая защита для сетапов LevelRetest («пробой диапазона + ретест»):
-        // Работает по R-множителям и дополнительно страхуется при уходе цены на >= +0.55% в плюс:
-        // При +0.70R (или >= +0.55% прибыли на широких стопах) стоп переносится в безубыток (+0.12% от входа для гарантии покрытия комиссий).
-        // При +1.30R стоп фиксирует гарантированную прибыль (+0.70R), защищая от разворота перед тейком 2R.
-        'level_retest_be_enabled' => (bool) env('TRADING_LEVEL_RETEST_BE_ENABLED', false), // ОТКЛЮЧЕНО: бэктест 84 дня (05.11.2026) — БУ/lock режут тейки 2R и дают худший результат (PF 0.82 против 1.14 у чистых 2R)
-        'level_retest_be_trigger_r' => (float) env('TRADING_LEVEL_RETEST_BE_TRIGGER_R', 0.70), // перенос в БУ при достижении 0.70R прибыли
-        'level_retest_be_trigger_pct' => (float) env('TRADING_LEVEL_RETEST_BE_TRIGGER_PCT', 0.55), // или при достижении +0.55% хода цены (для широких часовых стопов)
+        // Строго по R (бэктест 10 мес. с фильтром 4H EMA50 и min_stop 1.0%: BE @ 1.0R даёт
+        // +5.66R / PF 1.08 против +0.63R / PF 1.01 без BE, сокращая сливы с >= 1R с 22 до 1).
+        // Lock-profit и %-порог отключены, чтобы не душить тейки 2.0R на широких стопах.
+        'level_retest_be_enabled' => (bool) env('TRADING_LEVEL_RETEST_BE_ENABLED', true),
+        'level_retest_be_trigger_r' => (float) env('TRADING_LEVEL_RETEST_BE_TRIGGER_R', 1.00), // перенос в БУ при достижении 1.0R прибыли
+        'level_retest_be_trigger_pct' => (float) env('TRADING_LEVEL_RETEST_BE_TRIGGER_PCT', 0.0), // отключено (триггер строго по R)
         'level_retest_be_buffer_pct' => (float) env('TRADING_LEVEL_RETEST_BE_BUFFER_PCT', 0.12), // отступ за точку входа для покрытия комиссий (%)
-        'level_retest_lock_profit_enabled' => (bool) env('TRADING_LEVEL_RETEST_LOCK_PROFIT_ENABLED', true),
-        'level_retest_lock_trigger_r' => (float) env('TRADING_LEVEL_RETEST_LOCK_TRIGGER_R', 1.30), // фиксация части прибыли при 1.30R
+        'level_retest_lock_profit_enabled' => (bool) env('TRADING_LEVEL_RETEST_LOCK_PROFIT_ENABLED', false),
+        'level_retest_lock_trigger_r' => (float) env('TRADING_LEVEL_RETEST_LOCK_TRIGGER_R', 1.30), // фиксация части прибыли при 1.30R (если включено)
         'level_retest_lock_stop_r' => (float) env('TRADING_LEVEL_RETEST_LOCK_STOP_R', 0.70), // уровень нового стопа при фиксации прибыли (+0.70R)
         'dynamic_protection_skip_signals' => [],
 

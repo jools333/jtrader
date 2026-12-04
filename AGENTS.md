@@ -108,7 +108,7 @@ Trading logic is located in `app/Trading/`:
      - *Structure Hold (`structure_hold`)*: удержание уровня (свечи не закрываются глубже $0.35 \times \text{ATR}$).
      - *Retest (`retest`)*: возврат к уровню в зону $0.25 \times \text{ATR}$ и удержание за ним.
      - *Risk Window (`risk_window`)*: стоп за экстремум структуры с буфером $0.15 \times \text{ATR}$. **Минимальный стоп ужесточён до $\ge 1.00\%$** (`level_retest_min_stop_pct=1.00`, отсекает шумные микро-стопы вместо их раздувания); потолок $1.80\%$.
-     - *Exit*: полная фиксация на **2R** (`TAKE_PROFIT_MARKET` + `STOP_MARKET` на бирже) + тайм-стоп 16 часов (`TRADING_LEVEL_RETEST_MAX_HOLD_HOURS`). Без BE и трейлинга (они резали матожидание).
+     - *Exit*: полная фиксация на **2R** (`TAKE_PROFIT_MARKET` + `STOP_MARKET` на бирже) + **Break-Even строго при +1.0R** (`level_retest_be_enabled=true`, `level_retest_be_trigger_r=1.00`, `level_retest_be_trigger_pct=0.0`, `level_retest_lock_profit_enabled=false`, буфер `+0.12%` для комиссий) + тайм-стоп 16 часов (`TRADING_LEVEL_RETEST_MAX_HOLD_HOURS`).
      - *Portfolio Limits*: максимум **1** одновременная позиция, 1 в одном направлении.
 
   2. **`Strategies/Entry/SqueezeBreakoutStrategy`** (`SignalType::SqueezeBreakout`, 4h, "пробой сжатия полос Боллинджера"):
@@ -117,7 +117,9 @@ Trading logic is located in `app/Trading/`:
      - *Volume Surge (`volume_confirmation`)*: объем на пробойной свече $\ge 1.30 \times \text{SMA20}$ объема.
      - *Trend Alignment (`trend_alignment`)*: закрытие выше 4H EMA50 для LONG (ниже для SHORT).
      - *Risk Window (`risk_window`)*: начальный стоп ставится на расстоянии $2.0 \times \text{ATR}$ от цены входа (допустимое окно стопа $0.40\%–10.00\%$).
-     - *Exit — Chandelier ATR Trailing Stop*: стратегия **не имеет жесткого тейк-профита** (`target1=0.0`), чтобы давать прибыли течь по тренду. Динамический трейлинг `PositionManager::manageChandelierTrailing` подтягивает стоп на бирже на расстоянии $3.5 \times \text{ATR}$ от лучшей достигнутой цены (MFE). Тайм-стоп 480 часов (20 дней).
+     - *Exit — Intra-bar Staircase R-Lock + Chandelier ATR Trailing Stop*: стратегия **не имеет жесткого тейк-профита** (`target1=0.0`), чтобы давать прибыли течь по тренду. `PositionManager::manageChandelierTrailing` объединяет два механизма (выбирается более плотный валидный стоп):
+       1. *Внутрибаровый ступенчатый R-Lock* (проверяется каждые 5 минут по live-экстремуму с момента входа): при достижении **+1.0R** стоп переносится в **+0.20R** (`squeeze_lock1_trigger_r=1.0`, `squeeze_lock1_stop_r=0.20`), при достижении **+1.4R** — в **+0.50R** (`squeeze_lock2_trigger_r=1.4`, `squeeze_lock2_stop_r=0.50`), с автоматическим fallback на Lock1, если цена успела отскочить выше Lock2. Закрывает «слепую зону» расширения ATR (до +2.4R) и V-образных разворотов внутри 4H-свечи.
+       2. *Chandelier ATR Trail* (строго по закрытым 4H-свечам): подтягивает стоп на бирже на расстоянии $3.5 \times \text{ATR}$ от лучшей достигнутой цены закрытых баров, автоматически перехватывая управление на крупных трендах (+3R..+10R). Тайм-стоп 480 часов (20 дней).
      - *Position Sizing & Limits*: риск на сделку **0.05%** от баланса (~$45 per 1R на балансе 90,000 VST, не перегружает маржу при широких 4H стопах). Максимум **2** параллельные позиции.
      - *Бэктест (8.5 мес., все 8 пар)*: +63.4R, PF 1.52, все 8 инструментов и все 3 временных сплита закрылись в плюс. На периоде октябрь–ноябрь 2026: +13.9R (+$625) против -$125 у LevelRetest.
 - **`Strategies/Entry/BounceStrategy` (ОТКЛЮЧЕНА)** — легаси-детектор отскоков, оставлен в коде только для регрессионных тестов. Причина отключения: за 32 дня 144 сделки, 82% выходов по стопу, чистыми **−$618** (см. «Performance History»), микро-отскоки от ближайшего уровня не покрывали комиссии. Ниже — его исторические критерии:
@@ -155,18 +157,18 @@ Trading logic is located in `app/Trading/`:
     - `symbol_max_position_pct`: DOGE capped at 2.5% notional to restrict drawdown on noisy meme wicks.
   - *Pending Limit Order Sync Protection*: 3-minute grace period with resting order inspection prevents prematurely marking unfilled limit entries as closed.
   - *Trailing & Profit Protection*:
-    - `LEVEL_RETEST`: dynamic protection is **skipped** (`dynamic_protection_skip_signals`); position is held to 2R target or 16h time-stop.
-    - `SQUEEZE_BREAKOUT`: managed via `manageChandelierTrailing()` (ATR 3.5 trailing stop behind best price MFE, no fixed TP cap).
+    - `LEVEL_RETEST`: Break-Even строго при **+1.0R** (`+0.12%` буфер комиссий), без %-порога и без lock-profit; цель **2R** или тайм-стоп 16h.
+    - `SQUEEZE_BREAKOUT`: `manageChandelierTrailing()` — внутрибаровый ступенчатый R-Lock (`1.0R → +0.20R`, `1.4R → +0.50R`) + закрыто-баровый Chandelier ATR 3.5 trail без потолка TP.
     - Legacy signals: optional break-even at +0.38% and trailing at +0.60%.
   - *Exit Reason Price-Based Inference & Sync Protection (`BingXPositionSyncService::inferExitReasonFromPrice`)*:
     - Automatically classifies fills into `take_profit_hit`, `stop_loss_hit`, `trailing_stop`, or `break_even` by comparing fill price against level brackets.
-- **Active Strategies Status (2026-11-19)**:
+- **Active Strategies Status (2026-12-04)**:
   - **ENTRY**: Две параллельные стратегии:
     1. `LevelRetestStrategy` (`LEVEL_RETEST`, 1h, min stop 1.0%, 4H EMA50 filter, TP 2R, SL structural extreme, max 1 pos).
-    2. `SqueezeBreakoutStrategy` (`SQUEEZE_BREAKOUT`, 4h, BB Squeeze + Breakout + Volume 1.3x + 4H EMA50, Chandelier ATR 3.5 trail, max 2 pos).
+    2. `SqueezeBreakoutStrategy` (`SQUEEZE_BREAKOUT`, 4h, BB Squeeze + Breakout + Volume 1.3x + 4H EMA50, max 2 pos).
   - **EXIT**:
-    - `LevelRetest`: Bracket 2R на бирже + тайм-стоп 16h.
-    - `SqueezeBreakout`: Динамический Chandelier Trailing Stop на бирже (3.5 ATR) + тайм-стоп 480h (20 дней).
+    - `LevelRetest`: Bracket 2R на бирже + Break-Even при +1.0R (+0.12%) + тайм-стоп 16h.
+    - `SqueezeBreakout`: Внутрибаровый R-Lock (`1.0R → +0.20R`, `1.4R → +0.50R`) + Chandelier Trailing Stop по закрытым 4H (3.5 ATR) + тайм-стоп 480h (20 дней).
   - `BounceStrategy`, `BtcLeadLagStrategy`, `RetestStrategy`, `FalseBreakoutStrategy`, `TrendPullbackStrategy`, `EarlyReversalStrategy` — отключены / legacy.
 - **Real-Time WebSocket Impulse Trigger (`BtcImpulseDetector`)**:
   - `WsCandles` streams live `BTC-USDT@kline_1m` ticks via BingX WebSocket.
@@ -322,3 +324,13 @@ Real trade statistics (positions, PnL) should be checked on the production serve
     - Глобальный лимит: 3 открытые позиции (`TRADING_MAX_OPEN_POSITIONS=3`).
     - Лимиты по стратегиям: LevelRetest max 1, SqueezeBreakout max 2.
     - Планировщик: сканирование 1h каждую минуту, сканирование 4h каждые 5 минут.
+- **2026-11-19 – 2026-12-03: Аудит выходов SqueezeBreakout и LevelRetest, внедрение R-Lock и BE @ 1.0R (2026-12-04)**:
+  - *Фактические результаты по BingX VST API (18 сделок)*: Realized **−$136.41**, комиссии **−$41.01**, funding **−$0.70**, **Net PnL −$178.12** (баланс **89,456.70 VST**). `SQUEEZE_BREAKOUT`: 6 сделок, 2 победы (33.3%), Net **−$78.90**; `LEVEL_RETEST`: 12 сделок, 4 победы (33.3%), Net **−$81.49**.
+  - *Инцидент 3 декабря (`#650 ETH SHORT`, `#651 SOL SHORT`)*: на падении BTC до $50,820 обе позиции вышли в плавающий профит **+$122** (ETH `+5.89% / +1.19R`, SOL `+7.22% / +1.40R`), но обе закрылись по стопу в **−$74.4**.
+  - *Причины*:
+    1. *Расширение ATR*: на пробое после сжатия ATR вырос на +35% (`3.5 × ATR_curr ≈ 4.8 × ATR_entry = 2.4R`), из-за чего Chandelier оставил стоп в убытке (−3.7%..−4.4%).
+    2. *Закрыто-баровая задержка 4H*: дно пролива и V-отскок произошли внутри свечи 12:00–16:00 UTC до её закрытия.
+  - *Бэктест выходов (10 мес., фев–дек 2026, 5 активных пар, 1H внутри 4H, 0.10% комиссия)*:
+    - Фиксированный TP (`2R–3R`) и частичная фиксация 50% ломают `SqueezeBreakout` (`-10R..-19R` и `+9R` против `+33R`).
+    - Внутрибаровый ступенчатый R-Lock (`1.0R → +0.20R`, `1.4R → +0.50R`) + Chandelier `3.5 ATR`: **+37.53R** (vs `+33.00R`), **PF 1.42** (vs `1.33`), **Max DD 25.74R** (vs `34.15R`, −25%), **0 сливов с ≥1R** (vs 29), 3 декабря: **+$30** вместо −$74.
+    - Для `LevelRetest` (с фильтром 4H EMA50 и `min_stop=1.0%`): включение строгого BE @ **1.0R** (без %-порога и без lock-profit) улучшает 10-мес. итог с **+0.63R (PF 1.01)** до **+5.66R (PF 1.08)**, сокращая сливы с ≥1R с 22 до 1.

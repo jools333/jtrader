@@ -944,11 +944,14 @@ final class PositionManager
     }
 
     /**
-     * Chandelier ATR trailing stop for SQUEEZE_BREAKOUT (4h) positions.
+     * Chandelier ATR trailing stop + intra-bar staircase R-Lock for SQUEEZE_BREAKOUT (4h) positions.
      *
-     * Runs strictly on closed candles to avoid intra-bar whipsaws: tracks the
-     * best favorable extreme reached since open and trails stop by
-     * `squeeze_trail_atr * ATR(14)` only in the profitable direction.
+     * Combines two protections (tightest valid stop wins):
+     *   1) Intra-bar staircase R-Lock (evaluated every 5m scan using live extremes since open):
+     *      closes the volatility-expansion blind spot of Chandelier 3.5×ATR (at >= 1.0R locks +0.20R,
+     *      at >= 1.4R locks +0.50R), with automatic fallback to lower tier if live price crossed a higher tier.
+     *   2) Chandelier ATR trail (strictly on closed 4h bars): trails stop by `squeeze_trail_atr * ATR(14)`
+     *      behind closed-bar best extreme to ride large +3R..+10R trend moves without capping upside.
      *
      * @param  array<int, Candle>  $candles
      */
@@ -959,42 +962,55 @@ final class PositionManager
             return null;
         }
 
-        $closed = array_values($candles);
+        $allBars = array_values($candles);
+        $closed = $allBars;
         $nowSec = Carbon::now()->timestamp;
         while ($closed !== [] && intdiv((int) end($closed)->closeTime, 1000) >= $nowSec) {
             array_pop($closed);
         }
 
-        if (count($closed) < 16) {
-            return null;
-        }
-
-        $atr = $this->wilderAtr($closed, 14);
-        if ($atr <= 0.0) {
-            return null;
-        }
+        $atr = count($closed) >= 16 ? $this->wilderAtr($closed, 14) : 0.0;
 
         $agentConfig = (array) ($this->config['agent'] ?? []);
         $trailMult = (float) ($agentConfig['squeeze_trail_atr'] ?? $this->config['squeeze_trail_atr'] ?? 3.5);
-        if ($trailMult <= 0.0) {
-            return null;
-        }
+        $rLockEnabled = (bool) ($agentConfig['squeeze_r_lock_enabled'] ?? $this->config['squeeze_r_lock_enabled'] ?? true);
+        $lock1TriggerR = (float) ($agentConfig['squeeze_lock1_trigger_r'] ?? $this->config['squeeze_lock1_trigger_r'] ?? 1.00);
+        $lock1StopR = (float) ($agentConfig['squeeze_lock1_stop_r'] ?? $this->config['squeeze_lock1_stop_r'] ?? 0.20);
+        $lock2TriggerR = (float) ($agentConfig['squeeze_lock2_trigger_r'] ?? $this->config['squeeze_lock2_trigger_r'] ?? 1.40);
+        $lock2StopR = (float) ($agentConfig['squeeze_lock2_stop_r'] ?? $this->config['squeeze_lock2_stop_r'] ?? 0.50);
 
         $isLong = $position->direction() === Direction::Long;
+        $entry = (float) $position->entry_price;
+
+        $entryOpenTime = isset($position->entry_context['entry_open_time'])
+            ? (int) $position->entry_context['entry_open_time']
+            : null;
         $openedAtMs = $position->opened_at !== null
             ? (int) ($position->opened_at->getTimestamp() * 1000)
             : null;
 
         $intervalSec = (int) (config("exchange.timeframes.{$position->interval}") ?? 14400);
         $intervalMs = max(60_000, $intervalSec * 1000);
-        $minOpenTime = $openedAtMs !== null
-            ? (int) (floor($openedAtMs / $intervalMs) * $intervalMs)
-            : null;
+        $minOpenTime = $entryOpenTime;
+        if ($openedAtMs !== null) {
+            $openedBucketOpenTime = (int) (floor($openedAtMs / $intervalMs) * $intervalMs);
+            $minOpenTime = $minOpenTime !== null
+                ? max($minOpenTime, $openedBucketOpenTime)
+                : $openedBucketOpenTime;
+        }
 
         $exitContext = (array) ($position->exit_context ?? []);
-        $bestPrice = isset($exitContext['protection']['best_price'])
+        $initialStop = (float) (
+            $exitContext['protection']['initial_stop']
+            ?? $position->entry_context['signal']['stop']
+            ?? $position->stop_price
+        );
+        $riskUnit = abs($entry - $initialStop);
+
+        // 1. Closed-bar best favorable extreme (used exclusively for Chandelier ATR trailing).
+        $bestClosedPrice = isset($exitContext['protection']['best_price'])
             ? (float) $exitContext['protection']['best_price']
-            : (float) $position->entry_price;
+            : $entry;
 
         $seenClosedAfterOpen = false;
         foreach ($closed as $bar) {
@@ -1002,61 +1018,142 @@ final class PositionManager
                 continue;
             }
             $seenClosedAfterOpen = true;
-            if ($isLong && $bar->high > $bestPrice) {
-                $bestPrice = $bar->high;
-            } elseif (! $isLong && $bar->low > 0.0 && $bar->low < $bestPrice) {
-                $bestPrice = $bar->low;
+            if ($isLong && $bar->high > $bestClosedPrice) {
+                $bestClosedPrice = $bar->high;
+            } elseif (! $isLong && $bar->low > 0.0 && $bar->low < $bestClosedPrice) {
+                $bestClosedPrice = $bar->low;
             }
         }
 
-        if (! $seenClosedAfterOpen) {
+        // 2. Live intra-bar best favorable extreme (includes current in-progress 4h candle for R-Lock).
+        $bestLivePrice = isset($exitContext['protection']['best_live_price'])
+            ? (float) $exitContext['protection']['best_live_price']
+            : $bestClosedPrice;
+        if ($isLong && $bestClosedPrice > $bestLivePrice) {
+            $bestLivePrice = $bestClosedPrice;
+        } elseif (! $isLong && $bestClosedPrice > 0.0 && $bestClosedPrice < $bestLivePrice) {
+            $bestLivePrice = $bestClosedPrice;
+        }
+
+        foreach ($allBars as $bar) {
+            if ($minOpenTime !== null && $bar->openTime < $minOpenTime) {
+                continue;
+            }
+            if ($isLong && $bar->high > $bestLivePrice) {
+                $bestLivePrice = $bar->high;
+            } elseif (! $isLong && $bar->low > 0.0 && $bar->low < $bestLivePrice) {
+                $bestLivePrice = $bar->low;
+            }
+        }
+        if ($isLong && $livePrice > $bestLivePrice) {
+            $bestLivePrice = $livePrice;
+        } elseif (! $isLong && $livePrice < $bestLivePrice) {
+            $bestLivePrice = $livePrice;
+        }
+
+        $liveMfeR = $riskUnit > 0.0
+            ? (($isLong ? ($bestLivePrice - $entry) : ($entry - $bestLivePrice)) / $riskUnit)
+            : 0.0;
+
+        // 3. Collect all triggered stop candidates (Chandelier + Staircase R-Lock).
+        /** @var list<array{stop: float, reason: string}> $candidates */
+        $candidates = [];
+
+        if ($seenClosedAfterOpen && $atr > 0.0 && $trailMult > 0.0) {
+            $chandelierStop = $isLong
+                ? ($bestClosedPrice - $trailMult * $atr)
+                : ($bestClosedPrice + $trailMult * $atr);
+            $candidates[] = ['stop' => $chandelierStop, 'reason' => 'chandelier_trail'];
+        }
+
+        if ($rLockEnabled && $riskUnit > 0.0) {
+            if ($lock2TriggerR > 0.0 && $liveMfeR >= $lock2TriggerR) {
+                $lock2Stop = $isLong
+                    ? ($entry + $lock2StopR * $riskUnit)
+                    : ($entry - $lock2StopR * $riskUnit);
+                $candidates[] = ['stop' => $lock2Stop, 'reason' => 'squeeze_r_lock_2'];
+            }
+            if ($lock1TriggerR > 0.0 && $liveMfeR >= $lock1TriggerR) {
+                $lock1Stop = $isLong
+                    ? ($entry + $lock1StopR * $riskUnit)
+                    : ($entry - $lock1StopR * $riskUnit);
+                $candidates[] = ['stop' => $lock1Stop, 'reason' => 'squeeze_r_lock_1'];
+            }
+        }
+
+        if ($candidates === []) {
             return null;
         }
 
-        $candidateStop = $isLong
-            ? ($bestPrice - $trailMult * $atr)
-            : ($bestPrice + $trailMult * $atr);
-
-        $isBetter = $isLong
-            ? ($candidateStop > $position->stop_price)
-            : ($candidateStop < $position->stop_price);
-
-        if (! $isBetter) {
-            return null;
-        }
+        // Order candidates from tightest (best protection) to widest.
+        usort($candidates, static fn (array $a, array $b): int => $isLong
+            ? ($b['stop'] <=> $a['stop'])
+            : ($a['stop'] <=> $b['stop']));
 
         $minShiftPct = (float) ($agentConfig['protection_min_shift_pct'] ?? $this->config['protection_min_shift_pct'] ?? 0.03) / 100.0;
-        $shiftPct = abs($candidateStop - $position->stop_price) / $position->entry_price;
-        if ($shiftPct < $minShiftPct) {
+        $selectedStop = null;
+        $selectedReason = null;
+
+        foreach ($candidates as $cand) {
+            $isBetter = $isLong
+                ? ($cand['stop'] > $position->stop_price)
+                : ($cand['stop'] < $position->stop_price);
+            if (! $isBetter) {
+                continue;
+            }
+
+            $shiftPct = abs($cand['stop'] - $position->stop_price) / $entry;
+            if ($shiftPct < $minShiftPct) {
+                continue;
+            }
+
+            $rounded = ContractPrecision::roundPrice($cand['stop'], $position->symbol);
+            $stillBetter = $isLong
+                ? ($rounded > $position->stop_price)
+                : ($rounded < $position->stop_price);
+            if (! $stillBetter) {
+                continue;
+            }
+
+            // Validate against live market price before sending to BingX; if live price
+            // already crossed a tighter tier (e.g. Lock2), fall through to try a wider tier (Lock1).
+            if (($isLong && $rounded >= $livePrice) || (! $isLong && $rounded <= $livePrice)) {
+                Log::info(sprintf(
+                    '[dynamic_protection] Skipping %s for %s %s to %.6f: live price %.6f already crossed candidate stop',
+                    $cand['reason'],
+                    $position->symbol,
+                    $position->direction,
+                    $rounded,
+                    $livePrice
+                ));
+
+                continue;
+            }
+
+            $selectedStop = $rounded;
+            $selectedReason = $cand['reason'];
+            break;
+        }
+
+        if ($selectedStop === null || $selectedReason === null) {
             return null;
         }
 
-        $newStop = ContractPrecision::roundPrice($candidateStop, $position->symbol);
-
-        // Validate against live market price before sending to BingX.
-        if (($isLong && $newStop >= $livePrice) || (! $isLong && $newStop <= $livePrice)) {
-            Log::info(sprintf(
-                '[dynamic_protection] Skipping chandelier trail for %s %s to %.6f: live price %.6f already crossed candidate stop',
-                $position->symbol,
-                $position->direction,
-                $newStop,
-                $livePrice
-            ));
-
-            return null;
-        }
-
+        $newStop = $selectedStop;
         $profitPct = $isLong
-            ? (($livePrice - $position->entry_price) / $position->entry_price) * 100.0
-            : (($position->entry_price - $livePrice) / $position->entry_price) * 100.0;
+            ? (($livePrice - $entry) / $entry) * 100.0
+            : (($entry - $livePrice) / $entry) * 100.0;
 
         Log::info(sprintf(
-            '[dynamic_protection] Relocating stop for %s %s: %.6f -> %.6f (chandelier_trail, best: %.6f, atr: %.6f, profit: %.2f%%)',
+            '[dynamic_protection] Relocating stop for %s %s: %.6f -> %.6f (%s, best_closed: %.6f, best_live: %.6f, mfe_r: %.2fR, atr: %.6f, profit: %.2f%%)',
             $position->symbol,
             $position->direction,
             $position->stop_price,
             $newStop,
-            $bestPrice,
+            $selectedReason,
+            $bestClosedPrice,
+            $bestLivePrice,
+            $liveMfeR,
             $atr,
             $profitPct
         ));
@@ -1067,7 +1164,8 @@ final class PositionManager
         $moveResult = $this->executor->moveStop($position->symbol, $position->direction(), $newStop, $qty);
         if (! $moveResult->ok) {
             Log::warning(sprintf(
-                '[dynamic_protection] Exchange chandelier stop relocation rejected for %s %s to %.6f: %s',
+                '[dynamic_protection] Exchange %s stop relocation rejected for %s %s to %.6f: %s',
+                $selectedReason,
                 $position->symbol,
                 $position->direction,
                 $newStop,
@@ -1077,16 +1175,14 @@ final class PositionManager
             return null;
         }
 
-        $initialStop = $exitContext['protection']['initial_stop']
-            ?? $position->entry_context['signal']['stop']
-            ?? $position->stop_price;
-
         $exitContext['protection'] = [
-            'reason' => 'chandelier_trail',
-            'best_price' => $bestPrice,
+            'reason' => $selectedReason,
+            'best_price' => $bestClosedPrice,
+            'best_live_price' => $bestLivePrice,
+            'mfe_r' => round($liveMfeR, 3),
             'atr' => round($atr, 6),
             'profit_pct' => round($profitPct, 3),
-            'breakeven_set' => $isLong ? ($newStop >= $position->entry_price) : ($newStop <= $position->entry_price),
+            'breakeven_set' => $isLong ? ($newStop >= $entry) : ($newStop <= $entry),
             'initial_stop' => $initialStop,
             'updated_at' => Carbon::now()->toIso8601String(),
         ];

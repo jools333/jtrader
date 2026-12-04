@@ -561,7 +561,10 @@ class PositionManagerTest extends TestCase
             agent: $this->agent(),
             executor: new PaperTradeExecutor(Log::getLogger(), 1_000.0),
             config: array_merge((array) config('trading'), [
-                'agent' => array_merge((array) config('trading.agent'), ['level_retest_be_enabled' => true]),
+                'agent' => array_merge((array) config('trading.agent'), [
+                    'level_retest_be_enabled' => true,
+                    'level_retest_be_trigger_pct' => 0.55,
+                ]),
             ]),
         );
 
@@ -1081,7 +1084,7 @@ class PositionManagerTest extends TestCase
         $this->assertDatabaseCount('positions', 1);
     }
 
-    public function test_level_retest_protection_is_disabled_by_default(): void
+    public function test_level_retest_default_protection_moves_to_be_strictly_at_1r_without_lock_profit(): void
     {
         $pos = Position::create([
             'symbol' => 'ETH-USDT',
@@ -1090,11 +1093,12 @@ class PositionManagerTest extends TestCase
             'signal_type' => 'LEVEL_RETEST',
             'status' => Position::STATUS_OPEN,
             'entry_price' => 100.0,
-            'stop_price' => 98.0,
+            'stop_price' => 98.0, // 1.0R = 2.0 (2.0%)
             'target1' => 104.0,
             'target2' => 104.0,
             'quantity' => 1.0,
             'size' => 1.0,
+            'entry_context' => ['signal' => ['stop' => 98.0]],
             'opened_at' => now()->subMinutes(30),
         ]);
 
@@ -1104,10 +1108,22 @@ class PositionManagerTest extends TestCase
             config: (array) config('trading'),
         );
 
-        // +1.5R would trigger BE/lock if enabled; by default the setup is held to 2R.
-        $this->assertNull($manager->manageDynamicProtection($pos, 103.0, 103.0));
+        // 1. At +0.80R (+1.60% > old 0.55% pct threshold), BE must NOT trigger yet.
+        $this->assertNull($manager->manageDynamicProtection($pos, 101.6, 101.6));
         $pos->refresh();
         $this->assertEquals(98.0, $pos->stop_price);
+
+        // 2. At +1.00R, BE triggers and moves stop to entry + 0.12% buffer.
+        $beStop = $manager->manageDynamicProtection($pos, 102.0, 102.0);
+        $this->assertNotNull($beStop);
+        $pos->refresh();
+        $this->assertEqualsWithDelta(100.12, $pos->stop_price, 0.01);
+        $this->assertSame('break_even', $pos->exit_context['protection']['reason'] ?? null);
+
+        // 3. At +1.50R, lock-profit is disabled by default so stop stays at BE (holds for 2R target).
+        $this->assertNull($manager->manageDynamicProtection($pos, 103.0, 103.0));
+        $pos->refresh();
+        $this->assertEqualsWithDelta(100.12, $pos->stop_price, 0.01);
     }
 
     public function test_chandelier_trailing_moves_stop_on_closed_4h_bars_and_respects_live_price(): void
@@ -1145,12 +1161,13 @@ class PositionManagerTest extends TestCase
             config: array_merge((array) config('trading'), [
                 'agent' => array_merge((array) config('trading.agent'), [
                     'squeeze_trail_atr' => 3.5,
+                    'squeeze_r_lock_enabled' => false,
                     'protection_min_shift_pct' => 0.03,
                 ]),
             ]),
         );
 
-        // 1. Before any post-entry 4h bar closes (only current in-progress bar exists) -> no stop move.
+        // 1. Before any post-entry 4h bar closes (only current in-progress bar exists) -> no stop move when R-Lock is off.
         $inProgressBar = new \App\Market\DTO\Candle(
             $entryBarOpenMs,
             100.0,
@@ -1200,5 +1217,160 @@ class PositionManagerTest extends TestCase
         $this->assertNull($manager->manageChandelierTrailing($pos, array_merge($candlesWithClosed, [$closedBar2])));
         $pos->refresh();
         $this->assertEquals($movedStop, $pos->stop_price);
+    }
+
+    public function test_squeeze_breakout_intra_bar_staircase_r_lock_and_chandelier_handoff(): void
+    {
+        $barMs = 14_400_000;
+        $baseOpenMs = (int) (floor((now()->subHours(130)->getTimestamp() * 1000) / $barMs) * $barMs);
+
+        $candles = [];
+        for ($i = 0; $i < 20; $i++) {
+            $openMs = $baseOpenMs + $i * $barMs;
+            $candles[] = new \App\Market\DTO\Candle($openMs, 68.0, 69.0, 67.0, 68.0, 100.0, $openMs + $barMs - 1);
+        }
+
+        // Reproduces Dec 3 SOL SHORT: entry 66.943, initial stop 70.385 (1R = 3.442).
+        $entryBarOpenMs = $baseOpenMs + 20 * $barMs;
+        $pos = Position::create([
+            'symbol' => 'SOL-USDT',
+            'interval' => '4h',
+            'direction' => 'SHORT',
+            'signal_type' => \App\Trading\Enums\SignalType::SqueezeBreakout->value,
+            'status' => Position::STATUS_OPEN,
+            'entry_price' => 66.943,
+            'stop_price' => 70.385,
+            'target1' => 0.0,
+            'target2' => 0.0,
+            'quantity' => 13.33,
+            'size' => 1.0,
+            'entry_context' => [
+                'entry_open_time' => $entryBarOpenMs,
+                'signal' => ['stop' => 70.385],
+            ],
+            'opened_at' => \Illuminate\Support\Carbon::createFromTimestampMs($entryBarOpenMs + 30_000),
+        ]);
+
+        $manager = new PositionManager(
+            agent: $this->agent(),
+            executor: new PaperTradeExecutor(Log::getLogger(), 1_000.0),
+            config: (array) config('trading'),
+        );
+
+        // 1. Live in-progress bar drops to 63.40 (+1.03R) -> Lock1 immediately moves stop to entry - 0.20R (66.255).
+        $liveBar1 = new \App\Market\DTO\Candle(
+            $entryBarOpenMs,
+            66.943,
+            67.200,
+            63.400,
+            64.000,
+            500.0,
+            now()->addHour()->getTimestamp() * 1000,
+        );
+        $stop1 = $manager->manageChandelierTrailing($pos, array_merge($candles, [$liveBar1]));
+        $this->assertNotNull($stop1);
+        $pos->refresh();
+        $this->assertEqualsWithDelta(66.943 - 0.20 * 3.442, $pos->stop_price, 0.002);
+        $this->assertSame('squeeze_r_lock_1', $pos->exit_context['protection']['reason'] ?? null);
+        $this->assertTrue($pos->exit_context['protection']['breakeven_set'] ?? false);
+
+        // 2. Same in-progress bar capitulates to 62.111 (+1.404R) -> Lock2 immediately moves stop to entry - 0.50R (65.222).
+        $liveBar2 = new \App\Market\DTO\Candle(
+            $entryBarOpenMs,
+            66.943,
+            67.200,
+            62.111,
+            63.334,
+            900.0,
+            now()->addHour()->getTimestamp() * 1000,
+        );
+        $stop2 = $manager->manageChandelierTrailing($pos, array_merge($candles, [$liveBar2]));
+        $this->assertNotNull($stop2);
+        $pos->refresh();
+        $this->assertEqualsWithDelta(66.943 - 0.50 * 3.442, $pos->stop_price, 0.002);
+        $this->assertSame('squeeze_r_lock_2', $pos->exit_context['protection']['reason'] ?? null);
+
+        // 3. When a real trend continues down on closed 4h bars (e.g. to 50.0 -> +4.9R), Chandelier 3.5*ATR
+        //    surpasses Lock2 (65.222) and takes over seamlessly without capping upside.
+        $closedBar1 = new \App\Market\DTO\Candle(
+            $entryBarOpenMs,
+            66.943,
+            67.200,
+            62.111,
+            62.500,
+            900.0,
+            $entryBarOpenMs + $barMs - 1,
+        );
+        $closedBar2 = new \App\Market\DTO\Candle(
+            $entryBarOpenMs + $barMs,
+            62.500,
+            62.800,
+            50.000,
+            51.000,
+            1200.0,
+            $entryBarOpenMs + 2 * $barMs - 1,
+        );
+        $stop3 = $manager->manageChandelierTrailing($pos, array_merge($candles, [$closedBar1, $closedBar2]));
+        $this->assertNotNull($stop3);
+        $pos->refresh();
+        $this->assertLessThan(65.222, $pos->stop_price);
+        $this->assertGreaterThan(51.000, $pos->stop_price);
+        $this->assertSame('chandelier_trail', $pos->exit_context['protection']['reason'] ?? null);
+    }
+
+    public function test_squeeze_breakout_r_lock_falls_back_to_lock1_when_live_price_crossed_lock2(): void
+    {
+        $barMs = 14_400_000;
+        $baseOpenMs = (int) (floor((now()->subHours(130)->getTimestamp() * 1000) / $barMs) * $barMs);
+
+        $candles = [];
+        for ($i = 0; $i < 20; $i++) {
+            $openMs = $baseOpenMs + $i * $barMs;
+            $candles[] = new \App\Market\DTO\Candle($openMs, 68.0, 69.0, 67.0, 68.0, 100.0, $openMs + $barMs - 1);
+        }
+
+        $entryBarOpenMs = $baseOpenMs + 20 * $barMs;
+        $pos = Position::create([
+            'symbol' => 'SOL-USDT',
+            'interval' => '4h',
+            'direction' => 'SHORT',
+            'signal_type' => \App\Trading\Enums\SignalType::SqueezeBreakout->value,
+            'status' => Position::STATUS_OPEN,
+            'entry_price' => 66.943,
+            'stop_price' => 70.385, // 1R = 3.442 -> Lock2 = 65.222, Lock1 = 66.255
+            'target1' => 0.0,
+            'target2' => 0.0,
+            'quantity' => 13.33,
+            'size' => 1.0,
+            'entry_context' => [
+                'entry_open_time' => $entryBarOpenMs,
+                'signal' => ['stop' => 70.385],
+            ],
+            'opened_at' => \Illuminate\Support\Carbon::createFromTimestampMs($entryBarOpenMs + 30_000),
+        ]);
+
+        $manager = new PositionManager(
+            agent: $this->agent(),
+            executor: new PaperTradeExecutor(Log::getLogger(), 1_000.0),
+            config: (array) config('trading'),
+        );
+
+        // Bar spiked to 62.111 (+1.40R), then bounced to live close 65.600 (already above Lock2=65.222,
+        // but still below Lock1=66.255). Must skip Lock2 and still lock Lock1 instead of leaving stop at 70.385!
+        $spikedBar = new \App\Market\DTO\Candle(
+            $entryBarOpenMs,
+            66.943,
+            67.200,
+            62.111,
+            65.600,
+            900.0,
+            now()->addHour()->getTimestamp() * 1000,
+        );
+
+        $stop = $manager->manageChandelierTrailing($pos, array_merge($candles, [$spikedBar]));
+        $this->assertNotNull($stop);
+        $pos->refresh();
+        $this->assertEqualsWithDelta(66.943 - 0.20 * 3.442, $pos->stop_price, 0.002);
+        $this->assertSame('squeeze_r_lock_1', $pos->exit_context['protection']['reason'] ?? null);
     }
 }
